@@ -320,13 +320,12 @@ void Controllers::init() {
     Stopwatch s;
 
     if (int ret = bandwidthCtrl.enableBandwidthControl()) {
-        gLog.error("Failed to initialize BandwidthController (%s)", strerror(-ret));
-        // A failure to init almost definitely means that iptables failed to load
-        // our static ruleset, which then basically means network accounting will not work.
-        // As such simply exit netd.  This may crash loop the system, but by failing
-        // to bootup we will trigger rollback and thus this offers us protection against
-        // a mainline update breaking things.
-        exit(1);
+        // Old vendor kernels (4.4) reject parts of the static ruleset
+        // (e.g. '-m bpf --object-pinned' when BPF programs are not pinned).
+        // Exiting here crash-loops zygote via its onrestart hook on devices
+        // that can never satisfy the ruleset. Degrade gracefully instead:
+        // network accounting is unavailable, but netd (and the boot) survives.
+        gLog.error("Failed to initialize BandwidthController (%s) - continuing without bandwidth accounting", strerror(-ret));
     }
     gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
 
