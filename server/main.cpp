@@ -141,10 +141,12 @@ int main() {
     }
 
     if (libnetd_updatable_init(cg2_path.c_str())) {
+        // Old vendor kernels (4.4) cannot pin the BPF maps this initializes; netd
+        // must still come up so the rest of the network stack can start.
         ALOGE("libnetd_updatable_init failed");
-        //exit(1);
+    } else {
+        gLog.info("libnetd_updatable_init success");
     }
-    gLog.info("libnetd_updatable_init success");
 
     NetlinkManager *nm = NetlinkManager::Instance();
     if (nm == nullptr) {

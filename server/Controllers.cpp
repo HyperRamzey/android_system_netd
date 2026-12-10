@@ -325,7 +325,10 @@ void Controllers::init() {
         // Exiting here crash-loops zygote via its onrestart hook on devices
         // that can never satisfy the ruleset. Degrade gracefully instead:
         // network accounting is unavailable, but netd (and the boot) survives.
-        gLog.error("Failed to initialize BandwidthController (%s) - continuing without bandwidth accounting", strerror(-ret));
+        gLog.error(
+                "Failed to initialize BandwidthController (%s) - continuing without"
+                " bandwidth accounting",
+                strerror(-ret));
     }
     gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
 
