@@ -213,11 +213,9 @@ std::vector<std::string> getBasicAccountingCommands() {
             StringPrintf("-A bw_INPUT -j MARK --or-mark 0x%x", uidBillingMask),
             "-A bw_OUTPUT -j bw_global_alert",
             "-A bw_costly_shared -j bw_penalty_box",
-            ("-I bw_penalty_box -m bpf --object-pinned " XT_BPF_DENYLIST_PROG_PATH " -j REJECT"),
             "-A bw_penalty_box -j bw_happy_box",
             "-A bw_happy_box -j bw_data_saver",
             "-A bw_data_saver -j RETURN",
-            ("-I bw_happy_box -m bpf --object-pinned " XT_BPF_ALLOWLIST_PROG_PATH " -j RETURN"),
             "COMMIT",
 
             "*raw",
@@ -227,16 +225,6 @@ std::vector<std::string> getBasicAccountingCommands() {
             // respectively)
             ("-A bw_raw_PREROUTING -i " IPSEC_IFACE_PREFIX "+ -j RETURN"),
             "-A bw_raw_PREROUTING -m policy --pol ipsec --dir in -j RETURN",
-            // This is ingress interface accounting. There is no need to do anything specific
-            // for 464xlat here, because we only ever account 464xlat traffic on the clat
-            // interface and later correct for overhead (+20 bytes/packet).
-            //
-            // Note: eBPF offloaded packets never hit base interface's ip6tables, and non
-            // offloaded packets are dropped up above due to being marked with CLAT_MARK
-            //
-            // Hence we will never double count and additional corrections are not needed.
-            // We can simply take the sum of base and stacked (+20B/pkt) interface counts.
-            ("-A bw_raw_PREROUTING -m bpf --object-pinned " XT_BPF_INGRESS_PROG_PATH),
             "COMMIT",
 
             "*mangle",
@@ -246,13 +234,71 @@ std::vector<std::string> getBasicAccountingCommands() {
             "-A bw_mangle_POSTROUTING -m policy --pol ipsec --dir out -j RETURN",
             // Clear the uid billing done (egress) mark before sending this packet
             StringPrintf("-A bw_mangle_POSTROUTING -j MARK --set-mark 0x0/0x%x", uidBillingMask),
-            // This is egress interface accounting: we account 464xlat traffic only on
-            // the clat interface (as offloaded packets never hit base interface's ip6tables)
-            // and later sum base and stacked with overhead (+20B/pkt) in higher layers
-            ("-A bw_mangle_POSTROUTING -m bpf --object-pinned " XT_BPF_EGRESS_PROG_PATH),
             COMMIT_AND_CLOSE};
     // clang-format on
     return ipt_basic_accounting_commands;
+}
+
+std::vector<std::string> getBpfAccountingCommands() {
+    // Applied separately from getBasicAccountingCommands() so that on BPF-less
+    // vendor kernels (e.g. 4.4) where -m bpf --object-pinned fails, the core
+    // *filter/*raw/*mangle chains (bw_data_saver, CLAT drop, IPsec skips) are
+    // not rolled back atomically by iptables-restore.
+    // clang-format off
+    std::vector<std::string> ipt_bpf_accounting_commands = {
+            "*filter",
+            ("-I bw_penalty_box -m bpf --object-pinned " XT_BPF_DENYLIST_PROG_PATH " -j REJECT"),
+            ("-I bw_happy_box -m bpf --object-pinned " XT_BPF_ALLOWLIST_PROG_PATH " -j RETURN"),
+            "COMMIT",
+
+            "*raw",
+            ("-A bw_raw_PREROUTING -m bpf --object-pinned " XT_BPF_INGRESS_PROG_PATH),
+            "COMMIT",
+
+            "*mangle",
+            ("-A bw_mangle_POSTROUTING -m bpf --object-pinned " XT_BPF_EGRESS_PROG_PATH),
+            COMMIT_AND_CLOSE};
+    // clang-format on
+    return ipt_bpf_accounting_commands;
+}
+
+std::vector<std::string> getLegacyHappyBoxCommands() {
+    // System-UID exemption in bw_happy_box (OUTPUT hook, compatible with both
+    // xt_qtaguid and xt_owner). Applied in its own iptables-restore transaction
+    // so an ingress --socket-exists failure on a non-qtaguid kernel can never
+    // roll back system-UID Data Saver exemptions.
+    // clang-format off
+    std::vector<std::string> ipt_happy_box_commands = {
+            "*filter",
+            StringPrintf("-I bw_happy_box -m owner --uid-owner 0-%u -j RETURN",
+                         AID_APP_START - 1),
+            COMMIT_AND_CLOSE};
+    // clang-format on
+    return ipt_happy_box_commands;
+}
+
+std::vector<std::string> getLegacyQtaguidAccountingCommands() {
+    // Legacy xt_qtaguid (-m owner --socket-exists) rules for BPF-less vendor
+    // kernels where getBpfAccountingCommands() fails.
+    // clang-format off
+    std::vector<std::string> ipt_legacy_commands = {
+            "*filter",
+            "-A bw_INPUT -m owner --socket-exists",
+            ("-A bw_OUTPUT -o " IPSEC_IFACE_PREFIX "+ -j RETURN"),
+            "-A bw_OUTPUT -m policy --pol ipsec --dir out -j RETURN",
+            StringPrintf("-A bw_OUTPUT -m owner --uid-owner %u -j RETURN", AID_CLAT),
+            "-A bw_OUTPUT -m owner --socket-exists",
+            "COMMIT",
+
+            "*raw",
+            "-A bw_raw_PREROUTING -m owner --socket-exists",
+            "COMMIT",
+
+            "*mangle",
+            "-A bw_mangle_POSTROUTING -m owner --socket-exists",
+            COMMIT_AND_CLOSE};
+    // clang-format on
+    return ipt_legacy_commands;
 }
 
 }  // namespace
@@ -284,7 +330,24 @@ int BandwidthController::enableBandwidthControl() {
     flushCleanTables(false);
 
     std::string commands = Join(getBasicAccountingCommands(), '\n');
-    return iptablesRestoreFunction(V4V6, commands, nullptr);
+    int res = iptablesRestoreFunction(V4V6, commands, nullptr);
+    if (res != 0) {
+        return res;
+    }
+
+    std::string bpfCommands = Join(getBpfAccountingCommands(), '\n');
+    if (iptablesRestoreFunction(V4V6, bpfCommands, nullptr) != 0) {
+        ALOGW("xt_bpf accounting rules unavailable; falling back to legacy xt_qtaguid rules");
+        std::string happyBoxCommands = Join(getLegacyHappyBoxCommands(), '\n');
+        if (iptablesRestoreFunction(V4V6, happyBoxCommands, nullptr) != 0) {
+            ALOGW("Legacy bw_happy_box system-UID exemption failed");
+        }
+        std::string legacyCommands = Join(getLegacyQtaguidAccountingCommands(), '\n');
+        if (iptablesRestoreFunction(V4V6, legacyCommands, nullptr) != 0) {
+            ALOGW("Legacy xt_qtaguid accounting rules also failed; continuing with basic chains");
+        }
+    }
+    return 0;
 }
 
 std::string BandwidthController::makeDataSaverCommand(IptablesTarget target, bool enable) {
